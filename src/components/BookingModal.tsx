@@ -1,10 +1,16 @@
-import { useState, useEffect, ReactNode } from 'react';
+import { useState, useEffect, useCallback, ReactNode } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, CheckCircle2 } from 'lucide-react';
 import { DayPicker } from 'react-day-picker';
 import { format, addDays } from 'date-fns';
 import { useAuth } from '../context/AuthContext';
-import { createReservation, getReservationsByDate, ReservationStatus } from '../lib/reservations';
+import {
+  createReservation,
+  getOccupiedSlotsByDate,
+  ReservationStatus,
+  SlotTakenError,
+  SLOT_TAKEN_ERROR,
+} from '../lib/reservations';
 import { cn } from '../lib/utils';
 import "react-day-picker/dist/style.css";
 
@@ -91,46 +97,119 @@ export default function BookingModal({ isOpen, onClose }: { isOpen: boolean; onC
   const [occupiedSlots, setOccupiedSlots] = useState<string[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
+  const [submitError, setSubmitError] = useState('');
+
+  const resetForm = useCallback(() => {
+    setStep(1);
+    setCategory('');
+    setSelectedDate(undefined);
+    setSelectedTime('');
+    setName('');
+    setContact('');
+    setContactMethod('');
+    setNotes('');
+    setPrivacyAgreed(false);
+    setOccupiedSlots([]);
+    setIsSubmitting(false);
+    setIsSuccess(false);
+    setSubmitError('');
+  }, []);
+
+  const handleClose = useCallback(() => {
+    resetForm();
+    onClose();
+  }, [onClose, resetForm]);
 
   useEffect(() => {
-    if (selectedDate) {
-      const dateStr = format(selectedDate, 'yyyy-MM-dd');
-      getReservationsByDate(dateStr).then(res => {
-        setOccupiedSlots(res.map(r => r.timeSlot));
-      });
+    if (!isOpen) {
+      resetForm();
     }
+  }, [isOpen, resetForm]);
+
+  const refreshOccupiedSlots = useCallback(async (date: Date) => {
+    const dateStr = format(date, 'yyyy-MM-dd');
+    try {
+      const slots = await getOccupiedSlotsByDate(dateStr);
+      setOccupiedSlots(slots);
+    } catch (err) {
+      console.error('Failed to load occupied slots:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedDate) {
+      setOccupiedSlots([]);
+      return;
+    }
+
+    let cancelled = false;
+    const dateStr = format(selectedDate, 'yyyy-MM-dd');
+    setSelectedTime('');
+    setSubmitError('');
+
+    getOccupiedSlotsByDate(dateStr)
+      .then((slots) => {
+        if (!cancelled) {
+          setOccupiedSlots(slots);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load occupied slots:', err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [selectedDate]);
 
   const handleSubmit = async () => {
+    const trimmedName = name.trim();
+    const trimmedContact = contact.trim();
+    const trimmedNotes = notes.trim();
+
     const missingFields = [];
-    if (!category) missingFields.push("- BUSINESS CATEGORY (분야)");
-    if (!selectedDate) missingFields.push("- SCHEDULE (날짜)");
-    if (!selectedTime) missingFields.push("- TIME (시간)");
-    if (!name) missingFields.push("- 성함");
-    if (!contact) missingFields.push("- 연락처");
-    if (!privacyAgreed) missingFields.push("- 개인정보 수집 및 이용 동의");
+    if (!category) missingFields.push("BUSINESS CATEGORY (분야)");
+    if (!selectedDate) missingFields.push("SCHEDULE (날짜)");
+    if (!selectedTime) missingFields.push("TIME (시간)");
+    if (!trimmedName) missingFields.push("성함");
+    if (!trimmedContact) missingFields.push("연락처");
+    if (!privacyAgreed) missingFields.push("개인정보 수집 및 이용 동의");
 
     if (missingFields.length > 0) {
-      alert(`다음 필수 항목을 확인해 주십시오:\n\n${missingFields.join('\n')}`);
+      setSubmitError(`다음 필수 항목을 확인해 주십시오: ${missingFields.join(', ')}`);
       return;
     }
     
+    setSubmitError('');
     setIsSubmitting(true);
     try {
       await createReservation({
-        userId: user?.uid, // Optional for non-members
-        name,
-        contact: contactMethod ? `${contact} [${contactMethod}]` : contact,
+        userId: user?.uid, // Optional for non-members (replaced by stealth auth UID inside createReservation)
+        name: trimmedName,
+        contact: contactMethod ? `${trimmedContact} [${contactMethod}]` : trimmedContact,
         category,
         date: format(selectedDate, 'yyyy-MM-dd'),
         timeSlot: selectedTime,
         status: ReservationStatus.PENDING,
-        notes
+        notes: trimmedNotes
       });
       setIsSuccess(true);
     } catch (e) {
-      console.error(e);
-      alert("예약 처리 중 오류가 발생했습니다.");
+      const isSlotTaken =
+        e instanceof SlotTakenError ||
+        (e instanceof Error && e.message.includes(SLOT_TAKEN_ERROR));
+
+      if (isSlotTaken) {
+        if (selectedDate) {
+          await refreshOccupiedSlots(selectedDate);
+        }
+        setSelectedTime('');
+        setStep(2);
+        setSubmitError(`${SLOT_TAKEN_ERROR} 다른 시간대를 선택해 주십시오.`);
+      } else {
+        console.error(e);
+        setSubmitError("예약 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주십시오.");
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -145,7 +224,7 @@ export default function BookingModal({ isOpen, onClose }: { isOpen: boolean; onC
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
         className="absolute inset-0 bg-black/90 backdrop-blur-sm"
-        onClick={() => !isSubmitting && !isSuccess && onClose()}
+        onClick={() => !isSubmitting && handleClose()}
       />
 
       <motion.div
@@ -159,7 +238,10 @@ export default function BookingModal({ isOpen, onClose }: { isOpen: boolean; onC
           <span className="text-[18px] tracking-[0.2em] font-serif text-white/80">
             {isSuccess ? 'RESERVATION SUCCESSFUL' : 'PRIVATE SECURE LINE'}
           </span>
-          <button onClick={onClose} className="text-white/40 hover:text-brand-gold transition-colors">
+          <button
+            onClick={() => !isSubmitting && handleClose()}
+            className="text-white/40 hover:text-brand-gold transition-colors"
+          >
             <X className="w-8 h-8" />
           </button>
         </div>
@@ -175,7 +257,7 @@ export default function BookingModal({ isOpen, onClose }: { isOpen: boolean; onC
                 선진의 모든 상담은 철저한 기밀 보안 원칙 아래 오프더레코드로 진행됩니다.
               </p>
               <button 
-                onClick={onClose}
+                onClick={handleClose}
                 className="mt-8 bg-brand-gold text-black hover:bg-brand-gold/90 transition-all px-16 py-5 tracking-[0.2em] text-[16px] font-bold"
               >
                 CLOSE
@@ -184,6 +266,15 @@ export default function BookingModal({ isOpen, onClose }: { isOpen: boolean; onC
           ) : (
             <div className="w-full">
               
+              {submitError && (
+                <div
+                  role="alert"
+                  className="mb-6 px-5 py-4 border border-red-500/40 bg-red-500/10 text-red-200 text-[15px] leading-relaxed font-light break-keep"
+                >
+                  {submitError}
+                </div>
+              )}
+
               <AccordionSection
                 title="1. BUSINESS CATEGORY"
                 isOpen={step === 1}
@@ -241,6 +332,7 @@ export default function BookingModal({ isOpen, onClose }: { isOpen: boolean; onC
                               disabled={isOccupied}
                               onClick={() => {
                                 setSelectedTime(time);
+                                setSubmitError('');
                                 setTimeout(() => setStep(3), 300);
                               }}
                               className={cn(
@@ -278,6 +370,7 @@ export default function BookingModal({ isOpen, onClose }: { isOpen: boolean; onC
                       <input
                         type="text"
                         placeholder="입력란"
+                        maxLength={100}
                         value={name}
                         onChange={(e) => setName(e.target.value)}
                         className="allow-select w-full bg-transparent border-0 border-b border-white/20 p-3 px-1 focus:border-brand-gold focus:ring-0 outline-none transition-colors text-[18px] text-white placeholder-white/20"
@@ -288,6 +381,7 @@ export default function BookingModal({ isOpen, onClose }: { isOpen: boolean; onC
                       <input
                         type="text"
                         placeholder="010-0000-0000"
+                        maxLength={90}
                         value={contact}
                         onChange={(e) => setContact(e.target.value)}
                         className="allow-select w-full bg-transparent border-0 border-b border-white/20 p-3 px-1 focus:border-brand-gold focus:ring-0 outline-none transition-colors text-[18px] text-white placeholder-white/20"
@@ -331,6 +425,7 @@ export default function BookingModal({ isOpen, onClose }: { isOpen: boolean; onC
                   <div className="space-y-4">
                     <textarea
                       placeholder="대략적인 상황이나 증상을 간략히 남겨주시면,&#13;&#10;담당자가 확인 후 더욱 심도있는 상담을 준비합니다.&#13;&#10;기밀이 요구되는 사항은 기재하지 않으셔도 무방합니다."
+                      maxLength={2000}
                       value={notes}
                       onChange={(e) => setNotes(e.target.value)}
                       className="allow-select w-full h-40 bg-transparent border-0 border-b border-white/20 p-3 px-1 focus:border-brand-gold focus:ring-0 outline-none transition-colors text-[18px] text-white leading-[1.8] placeholder-white/20 resize-none font-light"
